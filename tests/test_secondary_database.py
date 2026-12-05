@@ -71,7 +71,6 @@ class SecondaryDatabaseTests(unittest.TestCase):
     def test_existing_user_stays_in_legacy_collection(self):
         legacy_users = AsyncMock()
         legacy_users.find_one = AsyncMock(return_value={"_id": 7})
-        legacy_users.update_one = AsyncMock(return_value=SimpleNamespace(upserted_id=None))
         secondary_users = AsyncMock()
 
         async def save():
@@ -82,8 +81,32 @@ class SecondaryDatabaseTests(unittest.TestCase):
                 return await database.save_user(7, "existing", "Existing User")
 
         self.assertFalse(asyncio.run(save()))
-        legacy_users.update_one.assert_awaited_once()
+        legacy_users.find_one.assert_awaited_once_with({"_id": 7}, {"_id": 1})
+        legacy_users.update_one.assert_not_awaited()
         secondary_users.update_one.assert_not_awaited()
+
+    def test_existing_secondary_user_updates_profile_without_overwriting_subscription(self):
+        legacy_users = AsyncMock()
+        legacy_users.find_one = AsyncMock(return_value=None)
+        secondary_users = AsyncMock()
+        secondary_users.update_one = AsyncMock(return_value=SimpleNamespace(upserted_id=None))
+
+        async def save():
+            with (
+                patch.object(database, "_users", legacy_users),
+                patch.object(database, "_secondary_users", secondary_users),
+            ):
+                return await database.save_user(7, "updated", "Updated User")
+
+        self.assertFalse(asyncio.run(save()))
+        legacy_users.update_one.assert_not_awaited()
+        secondary_users.update_one.assert_awaited_once()
+        query, update = secondary_users.update_one.await_args.args
+        self.assertEqual(query, {"_id": 7})
+        self.assertEqual(update["$set"], {"username": "updated", "first_name": "Updated User"})
+        self.assertNotIn("premium", update["$set"])
+        self.assertNotIn("subscription_expiry", update["$set"])
+        self.assertNotIn("payment_history", update["$set"])
 
     def test_new_user_is_created_only_in_secondary_collection(self):
         legacy_users = AsyncMock()
@@ -105,6 +128,7 @@ class SecondaryDatabaseTests(unittest.TestCase):
 
     def test_new_user_falls_back_to_legacy_when_secondary_is_unset(self):
         legacy_users = AsyncMock()
+        legacy_users.find_one = AsyncMock(return_value=None)
         legacy_users.update_one = AsyncMock(return_value=SimpleNamespace(upserted_id=7))
 
         async def save():

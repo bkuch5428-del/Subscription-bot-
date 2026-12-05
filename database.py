@@ -394,11 +394,11 @@ async def _next_plan_sort_order() -> int:
 # ── Users ─────────────────────────────────────────────────────────────────────
 
 async def save_user(user_id: int, username: str | None, first_name: str) -> bool:
-    """Upsert the user record. Returns True if the user is brand-new."""
-    if _secondary_users is not None and await _users.find_one({"_id": user_id}, {"_id": 1}):
-        collection = _users
-    else:
-        collection = _secondary_users if _secondary_users is not None else _users
+    """Create/update a non-legacy user record. Returns True if brand-new."""
+    if await _users.find_one({"_id": user_id}, {"_id": 1}):
+        return False
+
+    collection = _secondary_users if _secondary_users is not None else _users
     update = {
         "$set": {"username": username, "first_name": first_name},
         "$setOnInsert": {
