@@ -20,7 +20,6 @@ import random
 from datetime import datetime, timezone, timedelta
 
 from aiogram import Bot
-from pymongo.errors import PyMongoError
 
 from database import (
     get_setting,
@@ -112,23 +111,9 @@ async def _tick(bot: Bot) -> None:
     # Expire payment orders independently of reminder settings. The database
     # update is atomic, so an approval racing this sweep cannot win afterward.
     for order in await expire_due_orders():
-        try:
-            claimed = await claim_expiry_notification(order["_id"])
-        except PyMongoError:
-            logger.exception(
-                "Could not claim expiry notification order_id=%s",
-                order["_id"],
-            )
+        if not await claim_expiry_notification(order["_id"]):
             continue
-        if not claimed:
-            continue
-        try:
-            await cancel_reminder(order["user_id"], order["_id"])
-        except PyMongoError:
-            logger.exception(
-                "Could not cancel reminder for expired order order_id=%s",
-                order["_id"],
-            )
+        await cancel_reminder(order["user_id"], order["_id"])
         user = await get_user_info(order["user_id"])
         await log_payment_expired(
             bot,
@@ -170,15 +155,6 @@ async def _tick(bot: Bot) -> None:
         order_id = doc.get("order_id")
         plan_id = doc.get("plan_id")
         try:
-            await mark_first_reminder_sent(user_id, order_id)
-        except PyMongoError:
-            logger.exception(
-                "Could not mark first reminder sent; skipping delivery user_id=%s order_id=%s",
-                user_id,
-                order_id,
-            )
-            continue
-        try:
             await bot.send_message(
                 chat_id=user_id,
                 text=_render(first_template, doc, _DEFAULT_REMINDER_FIRST_MESSAGE),
@@ -186,20 +162,15 @@ async def _tick(bot: Bot) -> None:
             )
         except Exception:
             logger.warning("Failed to send first reminder to user %s", user_id)
+        # Mark sent regardless of delivery outcome — a blocked/invalid chat
+        # should not be retried forever. Scoped to order_id so a schedule
+        # replaced by a repeat Buy Now in the meantime is left untouched.
+        await mark_first_reminder_sent(user_id, order_id)
 
     for doc in await get_due_second_reminders(now):
         user_id = doc["_id"]
         order_id = doc.get("order_id")
         plan_id = doc.get("plan_id")
-        try:
-            await mark_second_reminder_sent(user_id, order_id)
-        except PyMongoError:
-            logger.exception(
-                "Could not complete second reminder; skipping delivery user_id=%s order_id=%s",
-                user_id,
-                order_id,
-            )
-            continue
         try:
             await bot.send_message(
                 chat_id=user_id,
@@ -208,26 +179,13 @@ async def _tick(bot: Bot) -> None:
             )
         except Exception:
             logger.warning("Failed to send final reminder to user %s", user_id)
+        await mark_second_reminder_sent(user_id, order_id)
 
     # ── One-time referral reminder ────────────────────────────────────────────
     for user_id in await get_due_referral_reminders(now):
         # Skip if the user has already made a purchase.
         if await has_any_approved_order(user_id):
-            try:
-                await mark_referral_reminder_sent(user_id)
-            except PyMongoError:
-                logger.exception(
-                    "Could not mark referral reminder complete user_id=%s",
-                    user_id,
-                )
-            continue
-        try:
             await mark_referral_reminder_sent(user_id)
-        except PyMongoError:
-            logger.exception(
-                "Could not mark referral reminder sent; skipping delivery user_id=%s",
-                user_id,
-            )
             continue
         try:
             await bot.send_message(
@@ -242,6 +200,8 @@ async def _tick(bot: Bot) -> None:
             )
         except Exception:
             logger.warning("Failed to send referral reminder to user %s", user_id)
+        # Mark sent regardless of delivery — never retry this reminder.
+        await mark_referral_reminder_sent(user_id)
 
     # ── Plan-interest reminder ────────────────────────────────────────────────
     for item in await get_due_plan_interest_reminders(now):
@@ -249,21 +209,7 @@ async def _tick(bot: Bot) -> None:
         plan_id = item["plan_id"]
         # Skip if the user has already purchased this specific plan.
         if await user_has_active_plan(user_id, plan_id):
-            try:
-                await mark_plan_interest_sent(user_id)
-            except PyMongoError:
-                logger.exception(
-                    "Could not mark plan-interest reminder complete user_id=%s",
-                    user_id,
-                )
-            continue
-        try:
             await mark_plan_interest_sent(user_id)
-        except PyMongoError:
-            logger.exception(
-                "Could not mark plan-interest reminder sent; skipping delivery user_id=%s",
-                user_id,
-            )
             continue
         try:
             await bot.send_message(
@@ -279,6 +225,8 @@ async def _tick(bot: Bot) -> None:
             )
         except Exception:
             logger.warning("Failed to send plan-interest reminder to user %s", user_id)
+        # Mark sent regardless of delivery outcome — never retry this reminder.
+        await mark_plan_interest_sent(user_id)
 
     # Start follow-up reminders for users who have not selected a plan.
     for item in await get_due_start_reminders(now):
@@ -317,11 +265,7 @@ async def _tick(bot: Bot) -> None:
 async def _tick_demo_sessions(bot: Bot) -> None:
     now = datetime.now(timezone.utc)
     for due in await get_due_demo_sessions(now):
-        try:
-            session = await claim_demo_expiry(due["_id"])
-        except PyMongoError:
-            logger.exception("Could not claim demo-session expiry session_id=%s", due["_id"])
-            continue
+        session = await claim_demo_expiry(due["_id"])
         if not session:
             continue
 
@@ -331,10 +275,4 @@ async def _tick_demo_sessions(bot: Bot) -> None:
             except Exception:
                 logger.info("Demo message %s was already deleted or unavailable", message_id)
 
-        try:
-            await complete_demo_deletion(session["_id"])
-        except PyMongoError:
-            logger.exception(
-                "Demo messages were deleted but session state could not be updated session_id=%s",
-                session["_id"],
-            )
+        await complete_demo_deletion(session["_id"])

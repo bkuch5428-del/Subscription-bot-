@@ -34,7 +34,6 @@ from qrcode.constants import ERROR_CORRECT_H
 
 from aiogram import Router, Bot, F
 from aiogram.types import CallbackQuery, Message, BufferedInputFile
-from pymongo.errors import PyMongoError
 
 from config import (
     LOG_CHANNEL_ID,
@@ -142,13 +141,7 @@ async def _edit_or_create_status_message(
     status_message = await call.message.answer(text, reply_markup=reply_markup)
     status_message_id = status_message.message_id
     info["status_message_id"] = status_message_id
-    try:
-        await update_order_status_message(order_id, user_id, status_message_id)
-    except PyMongoError:
-        logger.exception(
-            "Could not persist payment status message id order_id=%s",
-            order_id,
-        )
+    await update_order_status_message(order_id, user_id, status_message_id)
     logger.info(
         "Payment status message created order_id=%s message_id=%s",
         order_id,
@@ -162,14 +155,6 @@ async def _edit_or_create_status_message(
 
 def _make_order_id() -> str:
     return f"ORD{int(time.time() * 1000)}{secrets.token_hex(3).upper()}"
-
-
-def _activation_storage_error(order_id: str) -> str:
-    return (
-        "⚠️ Payment was detected, but the bot could not confirm that activation "
-        "was saved. Please do not pay again. Contact support and share order "
-        f"#{html.escape(order_id)}."
-    )
 
 
 def _format_amount(amount: str | Decimal) -> str:
@@ -1931,35 +1916,13 @@ async def callback_vc_check(call: CallbackQuery, bot: Bot) -> None:
         await _edit_or_create_status_message(call, bot, user.id, order_id, info, "⏳ <b>Checking your VC Gateway payment...</b>\n\nPlease wait a moment.")
         provider_status, summary = await verify_vc_gateway_payment(order)
         if summary:
-            try:
-                await save_provider_response_summary(order_id, user.id, {
-                    "status": summary.get("status"),
-                    "order_id": summary.get("order_id"),
-                    "amount": summary.get("amount"),
-                })
-            except PyMongoError:
-                logger.exception(
-                    "Could not save VC provider summary order_id=%s",
-                    order_id,
-                )
+            await save_provider_response_summary(order_id, user.id, {
+                "status": summary.get("status"),
+                "order_id": summary.get("order_id"),
+                "amount": summary.get("amount"),
+            })
         if provider_status == "SUCCESS":
-            try:
-                result = await approve_vc_gateway_order(order, user.id, summary)
-            except PyMongoError:
-                logger.exception(
-                    "VC payment verified but approval could not be confirmed order_id=%s user_id=%s",
-                    order_id,
-                    user.id,
-                )
-                await _edit_or_create_status_message(
-                    call,
-                    bot,
-                    user.id,
-                    order_id,
-                    info,
-                    _activation_storage_error(order_id),
-                )
-                return
+            result = await approve_vc_gateway_order(order, user.id, summary)
             if result:
                 expiry_str = result["subscription_end"].astimezone(_IST).strftime("%d %b %Y")
                 activation_text = (
@@ -1978,30 +1941,8 @@ async def callback_vc_check(call: CallbackQuery, bot: Bot) -> None:
                 )
                 await _edit_or_create_status_message(call, bot, user.id, order_id, info, activation_text, main_menu_keyboard())
             else:
-                try:
-                    latest_order = await get_order(order_id)
-                except PyMongoError:
-                    logger.exception(
-                        "Could not confirm VC order state after verification order_id=%s",
-                        order_id,
-                    )
-                    latest_order = None
-                if latest_order and latest_order.get("payment_status") == "approved":
-                    logger.info("VC duplicate callback ignored order_id=%s user_id=%s", order_id, user.id)
-                    text = "✅ <b>Your plan is already activated.</b>\n\nUse /status to check your subscription."
-                    markup = main_menu_keyboard()
-                else:
-                    text = _activation_storage_error(order_id)
-                    markup = None
-                await _edit_or_create_status_message(
-                    call,
-                    bot,
-                    user.id,
-                    order_id,
-                    info,
-                    text,
-                    markup,
-                )
+                logger.info("VC duplicate callback ignored order_id=%s user_id=%s", order_id, user.id)
+                await _edit_or_create_status_message(call, bot, user.id, order_id, info, "✅ <b>Your plan is already activated.</b>\n\nUse /status to check your subscription.", main_menu_keyboard())
             return
         logger.info(
             "VC PAYMENT STATUS CHECK old_internal_order_id=%s old_vc_order_id=%s gateway_status=%s gateway_message=%s",
@@ -2097,34 +2038,17 @@ async def callback_i_have_paid(call: CallbackQuery, bot: Bot) -> None:
         )
 
         if status == "success":
-            try:
-                order = await get_order(order_id)
-                marked_pending = bool(order and order.get("user_id") == user.id)
-                if marked_pending:
-                    marked_pending = await update_order_status(order_id, "pending")
-                result = await approve_order(order_id, expected_user_id=user.id) if marked_pending else None
-            except PyMongoError:
-                logger.exception(
-                    "FamApp payment verified but approval could not be confirmed order_id=%s user_id=%s",
-                    order_id,
-                    user.id,
-                )
-                _awaiting_proof.pop(user.id, None)
-                await _edit_or_create_status_message(
-                    call,
-                    bot,
-                    user.id,
-                    order_id,
-                    info,
-                    _activation_storage_error(order_id),
-                )
-                return
+            order = await get_order(order_id)
+            marked_pending = bool(order and order.get("user_id") == user.id)
+            if marked_pending:
+                marked_pending = await update_order_status(order_id, "pending")
             logger.info(
                 "Automatic payment state transition order_id=%s user_id=%s marked_pending=%s",
                 order_id,
                 user.id,
                 marked_pending,
             )
+            result = await approve_order(order_id, expected_user_id=user.id) if marked_pending else None
             logger.info(
                 "Automatic payment approval completed order_id=%s user_id=%s approved=%s",
                 order_id,
@@ -2167,34 +2091,17 @@ async def callback_i_have_paid(call: CallbackQuery, bot: Bot) -> None:
                     main_menu_keyboard(),
                 )
             else:
-                try:
-                    latest_order = await get_order(order_id)
-                except PyMongoError:
-                    logger.exception(
-                        "Could not confirm FamApp order state after verification order_id=%s",
-                        order_id,
-                    )
-                    latest_order = None
-                if latest_order and latest_order.get("payment_status") == "approved":
-                    await _edit_or_create_status_message(
-                        call,
-                        bot,
-                        user.id,
-                        order_id,
-                        info,
-                        "✅ <b>Your plan is already activated.</b>\n\n"
-                        "Use /status to check your subscription.",
-                        main_menu_keyboard(),
-                    )
-                else:
-                    await _edit_or_create_status_message(
-                        call,
-                        bot,
-                        user.id,
-                        order_id,
-                        info,
-                        _activation_storage_error(order_id),
-                    )
+                # Order may have already been approved (e.g. double-tap).
+                await _edit_or_create_status_message(
+                    call,
+                    bot,
+                    user.id,
+                    order_id,
+                    info,
+                    "✅ <b>Your plan is already activated.</b>\n\n"
+                    "Use /status to check your subscription.",
+                    main_menu_keyboard(),
+                )
 
         elif status == "pending":
             await _edit_or_create_status_message(
@@ -2450,25 +2357,13 @@ async def callback_manual_approve(call: CallbackQuery, bot: Bot) -> None:
         await call.answer("⚠️ Invalid callback data.", show_alert=True)
         return
 
-    try:
-        order = await get_order(order_id)
-        if not order or order.get("user_id") != user_id or _order_provider(order) != "manual":
-            await call.answer("⚠️ Invalid manual payment order.", show_alert=True)
-            return
-
-        # approve_order requires pending status (already set when screenshot was received)
-        result = await approve_order(order_id, expected_user_id=user_id)
-    except PyMongoError:
-        logger.exception(
-            "Manual approval could not be confirmed order_id=%s user_id=%s",
-            order_id,
-            user_id,
-        )
-        await call.message.answer(
-            "⚠️ Approval could not be confirmed in MongoDB. Check the order status "
-            "and database connection before retrying."
-        )
+    order = await get_order(order_id)
+    if not order or order.get("user_id") != user_id or _order_provider(order) != "manual":
+        await call.answer("⚠️ Invalid manual payment order.", show_alert=True)
         return
+
+    # approve_order requires pending status (already set when screenshot was received)
+    result = await approve_order(order_id, expected_user_id=user_id)
     logger.info(
         "Manual payment approval completed order_id=%s user_id=%s approved=%s",
         order_id,

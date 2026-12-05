@@ -51,7 +51,7 @@ from database import (
     get_referral_stats,
     reset_referral_data,
     admin_add_referrals,
-    get_approved_subscriber_ids,
+    _orders,
 )
 from keyboards.menu import (
     admin_panel_keyboard,
@@ -507,7 +507,13 @@ async def cb_premium_subscribers_plan(call: CallbackQuery) -> None:
         )
         return
 
-    user_ids = await get_approved_subscriber_ids(plan_id)
+    user_ids = await _orders.distinct(
+        "user_id",
+        {
+            "payment_status": "approved",
+            "plan_id": plan_id,
+        },
+    )
 
     await call.message.edit_text(
         "📢 <b>Premium Subscribers</b>\n\n"
@@ -568,7 +574,13 @@ async def cb_premium_subscribers_send(call: CallbackQuery, bot: Bot) -> None:
     st["step"] = "premium_subscribers:sending"
     await call.answer()
 
-    user_ids = await get_approved_subscriber_ids(plan_id)
+    user_ids = await _orders.distinct(
+        "user_id",
+        {
+            "payment_status": "approved",
+            "plan_id": plan_id,
+        },
+    )
     total = len(user_ids)
     sent = 0
     failed = 0
