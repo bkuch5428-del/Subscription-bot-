@@ -13,7 +13,8 @@ Collections (auto-created on first write — no manual setup needed):
   counters         — internal auto-increment sequence tracker
 
 Connection:
-  URI is read exclusively from the MONGODB_URI environment variable.
+  The legacy URI is read from MONGODB_URI. New user/order data can be written
+  to a secondary database when SECONDARY_MONGO_URI is configured.
   Database name is fixed: "premium_bot".
 """
 
@@ -24,6 +25,7 @@ from datetime import datetime, timezone, timedelta
 
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument, UpdateOne
+from pymongo.errors import DuplicateKeyError
 from config import VC_GATEWAY_ENABLED
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,11 @@ if not MONGODB_URI:
         "MONGODB_URI is not set. Add it as an environment secret "
         "(MongoDB Atlas connection string)."
     )
+SECONDARY_MONGO_URI = os.getenv("SECONDARY_MONGO_URI", "").strip()
+if SECONDARY_MONGO_URI and SECONDARY_MONGO_URI == MONGODB_URI.strip():
+    raise ValueError(
+        "SECONDARY_MONGO_URI must point to a different MongoDB cluster than MONGODB_URI."
+    )
 
 DB_NAME = "premium_bot"
 
@@ -41,6 +48,8 @@ DB_NAME = "premium_bot"
 
 _client = AsyncIOMotorClient(MONGODB_URI)
 _db = _client[DB_NAME]
+_secondary_client = AsyncIOMotorClient(SECONDARY_MONGO_URI) if SECONDARY_MONGO_URI else None
+_secondary_db = _secondary_client[DB_NAME] if _secondary_client is not None else None
 
 _users = _db["users"]
 _plans = _db["plans"]
@@ -49,6 +58,114 @@ _settings = _db["settings"]
 _counters = _db["counters"]
 _reminders = _db["reminders"]
 _demo_sessions = _db["demo_sessions"]
+
+_secondary_users = _secondary_db["users"] if _secondary_db is not None else None
+_secondary_orders = _secondary_db["orders"] if _secondary_db is not None else None
+_secondary_reminders = _secondary_db["reminders"] if _secondary_db is not None else None
+_secondary_demo_sessions = _secondary_db["demo_sessions"] if _secondary_db is not None else None
+
+
+def _unique_collections(*collections):
+    """Return configured collections once, preserving their supplied priority."""
+    unique = []
+    for collection in collections:
+        if collection is not None and all(collection is not prior for prior in unique):
+            unique.append(collection)
+    return tuple(unique)
+
+
+def _user_collections():
+    # Legacy data takes precedence if a user happens to exist in both stores.
+    return _unique_collections(_users, _secondary_users)
+
+
+def _order_collections():
+    # New orders are checked first; legacy orders remain available for history
+    # and for completing payment sessions that were pending before the switch.
+    return _unique_collections(_secondary_orders, _orders)
+
+
+def _reminder_collections():
+    return _unique_collections(_reminders, _secondary_reminders)
+
+
+def _demo_session_collections():
+    return _unique_collections(_demo_sessions, _secondary_demo_sessions)
+
+
+def _new_order_collection():
+    return _secondary_orders if _secondary_orders is not None else _orders
+
+
+def _new_reminder_collection():
+    return _secondary_reminders if _secondary_reminders is not None else _reminders
+
+
+def _new_demo_session_collection():
+    return _secondary_demo_sessions if _secondary_demo_sessions is not None else _demo_sessions
+
+
+async def _user_collection(user_id: int):
+    """Choose the existing user's store, defaulting new users to secondary."""
+    if _secondary_users is None:
+        return _users
+    if await _users.find_one({"_id": user_id}, {"_id": 1}):
+        return _users
+    return _secondary_users
+
+
+async def _find_user_doc(user_id: int, projection: dict | None = None):
+    for collection in _user_collections():
+        doc = await collection.find_one({"_id": user_id}, projection)
+        if doc:
+            return collection, doc
+    return (_secondary_users if _secondary_users is not None else _users), None
+
+
+async def _find_order_collection(order_id: str):
+    for collection in _order_collections():
+        if await collection.find_one({"_id": order_id}, {"_id": 1}):
+            return collection
+    return None
+
+
+async def _find_order_doc(order_id: str, projection: dict | None = None):
+    for collection in _order_collections():
+        doc = await collection.find_one({"_id": order_id}, projection)
+        if doc:
+            return collection, doc
+    return None, None
+
+
+async def _collect_order_docs(query: dict, projection: dict | None = None) -> list[dict]:
+    docs = []
+    for collection in _order_collections():
+        cursor = collection.find(query, projection) if projection is not None else collection.find(query)
+        docs.extend([doc async for doc in cursor])
+    return docs
+
+
+async def _collect_user_docs(query: dict, projection: dict | None = None) -> list[dict]:
+    docs_by_id = {}
+    for collection in _user_collections():
+        cursor = collection.find(query, projection) if projection is not None else collection.find(query)
+        async for doc in cursor:
+            docs_by_id.setdefault(doc["_id"], doc)
+    return list(docs_by_id.values())
+
+
+async def _reminder_collection(query: dict):
+    for collection in _reminder_collections():
+        if await collection.find_one(query, {"_id": 1}):
+            return collection
+    return _new_reminder_collection()
+
+
+async def _demo_session_collection(session_id: str):
+    for collection in _demo_session_collections():
+        if await collection.find_one({"_id": session_id}, {"_id": 1}):
+            return collection
+    return _new_demo_session_collection()
 
 
 def _as_utc_datetime(value: datetime | str | None) -> datetime | None:
@@ -135,6 +252,15 @@ async def init_db() -> None:
     await _reminders.create_index("first_due")
     await _reminders.create_index("second_due")
     await _demo_sessions.create_index([("status", 1), ("expires_at", 1)])
+    if _secondary_orders is not None:
+        await _secondary_orders.create_index("payment_status")
+        await _secondary_orders.create_index("user_id")
+        await _secondary_orders.create_index("subscription_end")
+        await _secondary_orders.create_index("payment_provider")
+        await _secondary_orders.create_index("vc_order_id", sparse=True, unique=True)
+        await _secondary_reminders.create_index("first_due")
+        await _secondary_reminders.create_index("second_due")
+        await _secondary_demo_sessions.create_index([("status", 1), ("expires_at", 1)])
 
     # Backfill sort_order for legacy plans (created before plan ordering
     # existed) so every plan has one, without disturbing admin-set orders.
@@ -228,6 +354,8 @@ async def init_db() -> None:
         )
         logger.info("Migrated payment_message: updated 'I Have Paid' line to 'Check Payment Status'")
 
+    if _secondary_client is not None:
+        logger.info("Secondary MongoDB connected — database %r ready", DB_NAME)
     logger.info("MongoDB connected — database %r ready", DB_NAME)
 
 
@@ -261,38 +389,44 @@ async def _next_plan_sort_order() -> int:
 
 async def save_user(user_id: int, username: str | None, first_name: str) -> bool:
     """Upsert the user record. Returns True if the user is brand-new."""
-    existing = await _users.find_one({"_id": user_id}, {"_id": 1})
-    is_new = existing is None
-    await _users.update_one(
-        {"_id": user_id},
-        {
-            "$set": {"username": username, "first_name": first_name},
-            "$setOnInsert": {
-                "joined_at":                 datetime.now(timezone.utc),
-                "referral_code":             user_id,   # referral_code == user_id
-                "referred_by":               None,
-                "total_referrals":           0,
-                "referral_discount":         0,
-                "referral_reminder_sent":    False,
-                "referral_reminder_due_at":  None,
-                "plan_interest_plan_id":     None,
-                "plan_interest_due_at":      None,
-                "plan_interest_sent":        False,
-                "start_reminder_initialized": False,
-                "start_reminder_cancelled":   False,
-                "start_reminder_step":        0,
-                "start_reminder_due_at":      None,
-            },
+    if _secondary_users is not None and await _users.find_one({"_id": user_id}, {"_id": 1}):
+        collection = _users
+    else:
+        collection = _secondary_users if _secondary_users is not None else _users
+    update = {
+        "$set": {"username": username, "first_name": first_name},
+        "$setOnInsert": {
+            "joined_at":                 datetime.now(timezone.utc),
+            "referral_code":             user_id,   # referral_code == user_id
+            "referred_by":               None,
+            "total_referrals":           0,
+            "referral_discount":         0,
+            "referral_reminder_sent":    False,
+            "referral_reminder_due_at":  None,
+            "plan_interest_plan_id":     None,
+            "plan_interest_due_at":      None,
+            "plan_interest_sent":        False,
+            "start_reminder_initialized": False,
+            "start_reminder_cancelled":   False,
+            "start_reminder_step":        0,
+            "start_reminder_due_at":      None,
         },
-        upsert=True,
-    )
+    }
+    try:
+        result = await collection.update_one({"_id": user_id}, update, upsert=True)
+        is_new = result.upserted_id is not None
+    except DuplicateKeyError:
+        # Concurrent /start updates can race after the initial existence check.
+        await collection.update_one({"_id": user_id}, {"$set": {"username": username, "first_name": first_name}})
+        is_new = False
     return is_new
 
 
 async def schedule_referral_reminder(user_id: int, due_at: datetime) -> None:
     """Schedule a one-time referral reminder for a new user.
     No-op if the reminder has already been sent or scheduled."""
-    await _users.update_one(
+    collection = await _user_collection(user_id)
+    await collection.update_one(
         {"_id": user_id, "referral_reminder_sent": False},
         {"$set": {"referral_reminder_due_at": due_at}},
     )
@@ -300,19 +434,20 @@ async def schedule_referral_reminder(user_id: int, due_at: datetime) -> None:
 
 async def get_due_referral_reminders(now: datetime) -> list[int]:
     """Return user_ids whose referral reminder is due and not yet sent."""
-    cursor = _users.find(
+    docs = await _collect_user_docs(
         {
             "referral_reminder_sent":   False,
             "referral_reminder_due_at": {"$ne": None, "$lte": now},
         },
         {"_id": 1},
     )
-    return [doc["_id"] async for doc in cursor]
+    return [doc["_id"] for doc in docs]
 
 
 async def mark_referral_reminder_sent(user_id: int) -> None:
     """Mark the referral reminder as sent so it is never sent again."""
-    await _users.update_one(
+    collection = await _user_collection(user_id)
+    await collection.update_one(
         {"_id": user_id},
         {"$set": {"referral_reminder_sent": True}},
     )
@@ -325,7 +460,8 @@ async def save_plan_interest(user_id: int, plan_id: int, due_at: datetime) -> No
     replaces the old one — the reminder always fires for the most recent plan.
     Resets plan_interest_sent to False so a fresh reminder can be scheduled.
     """
-    await _users.update_one(
+    collection = await _user_collection(user_id)
+    await collection.update_one(
         {"_id": user_id},
         {"$set": {
             "plan_interest_plan_id": plan_id,
@@ -342,7 +478,8 @@ async def clear_plan_interest(user_id: int) -> None:
     the due timestamp has not yet elapsed.  Does not clear plan_interest_plan_id
     so the stored plan is still available for auditing.
     """
-    await _users.update_one(
+    collection = await _user_collection(user_id)
+    await collection.update_one(
         {"_id": user_id},
         {"$set": {"plan_interest_sent": True}},
     )
@@ -350,7 +487,8 @@ async def clear_plan_interest(user_id: int) -> None:
 
 async def schedule_start_reminders(user_id: int, due_at: datetime) -> bool:
     """Create the first follow-up schedule once for a user who has not selected a plan."""
-    result = await _users.update_one(
+    collection = await _user_collection(user_id)
+    result = await collection.update_one(
         {
             "_id": user_id,
             "start_reminder_initialized": {"$ne": True},
@@ -368,7 +506,7 @@ async def schedule_start_reminders(user_id: int, due_at: datetime) -> bool:
 
 async def get_due_start_reminders(now: datetime) -> list[dict]:
     """Return pending start follow-up reminders that are due."""
-    cursor = _users.find(
+    docs = await _collect_user_docs(
         {
             "start_reminder_initialized": True,
             "start_reminder_cancelled": {"$ne": True},
@@ -379,7 +517,7 @@ async def get_due_start_reminders(now: datetime) -> list[dict]:
     )
     return [
         {"user_id": doc["_id"], "step": doc.get("start_reminder_step", 0)}
-        async for doc in cursor
+        for doc in docs
     ]
 
 
@@ -391,7 +529,8 @@ async def advance_start_reminder(user_id: int, step: int, due_at: datetime | Non
     }}
     if due_at is None:
         update["$set"]["start_reminder_cancelled"] = True
-    result = await _users.update_one(
+    collection = await _user_collection(user_id)
+    result = await collection.update_one(
         {
             "_id": user_id,
             "start_reminder_cancelled": {"$ne": True},
@@ -404,7 +543,8 @@ async def advance_start_reminder(user_id: int, step: int, due_at: datetime | Non
 
 async def cancel_start_reminders(user_id: int) -> None:
     """Permanently cancel all remaining start follow-up reminders."""
-    await _users.update_one(
+    collection = await _user_collection(user_id)
+    await collection.update_one(
         {"_id": user_id, "start_reminder_cancelled": {"$ne": True}},
         {"$set": {
             "start_reminder_cancelled": True,
@@ -418,7 +558,7 @@ async def get_due_plan_interest_reminders(now: datetime) -> list[dict]:
 
     Each item is {"user_id": int, "plan_id": int}.
     """
-    cursor = _users.find(
+    docs = await _collect_user_docs(
         {
             "plan_interest_sent":    False,
             "plan_interest_plan_id": {"$ne": None},
@@ -428,13 +568,14 @@ async def get_due_plan_interest_reminders(now: datetime) -> list[dict]:
     )
     return [
         {"user_id": doc["_id"], "plan_id": doc["plan_interest_plan_id"]}
-        async for doc in cursor
+        for doc in docs
     ]
 
 
 async def mark_plan_interest_sent(user_id: int) -> None:
     """Mark the plan-interest reminder as sent so it never fires again."""
-    await _users.update_one(
+    collection = await _user_collection(user_id)
+    await collection.update_one(
         {"_id": user_id},
         {"$set": {"plan_interest_sent": True}},
     )
@@ -442,11 +583,14 @@ async def mark_plan_interest_sent(user_id: int) -> None:
 
 async def has_any_approved_order(user_id: int) -> bool:
     """Return True if the user has at least one approved (purchased) order."""
-    doc = await _orders.find_one(
-        {"user_id": user_id, "payment_status": "approved"},
-        {"_id": 1},
-    )
-    return doc is not None
+    for collection in _order_collections():
+        doc = await collection.find_one(
+            {"user_id": user_id, "payment_status": "approved"},
+            {"_id": 1},
+        )
+        if doc is not None:
+            return True
+    return False
 
 
 async def save_referral(user_id: int, referrer_id: int) -> bool:
@@ -468,7 +612,8 @@ async def save_referral(user_id: int, referrer_id: int) -> bool:
         return False
 
     # Atomically set referred_by only if it is still None (first referral wins).
-    result = await _users.update_one(
+    user_collection = await _user_collection(user_id)
+    result = await user_collection.update_one(
         {"_id": user_id, "referred_by": None},
         {"$set": {"referred_by": referrer_id}},
     )
@@ -481,8 +626,8 @@ async def save_referral(user_id: int, referrer_id: int) -> bool:
     max_refs     =         int((await get_setting("max_referrals",        "0"))   or 0)
 
     # Fetch the referrer's current counters.
-    referrer_doc = await _users.find_one(
-        {"_id": referrer_id},
+    referrer_collection, referrer_doc = await _find_user_doc(
+        referrer_id,
         {"total_referrals": 1, "referral_discount": 1},
     )
     if not referrer_doc:
@@ -503,7 +648,7 @@ async def save_referral(user_id: int, referrer_id: int) -> bool:
     new_referrals = current_referrals + 1
     new_discount  = min(current_discount + reward_pct, max_discount)
 
-    await _users.update_one(
+    await referrer_collection.update_one(
         {"_id": referrer_id},
         {"$set": {"total_referrals": new_referrals, "referral_discount": new_discount}},
     )
@@ -522,10 +667,7 @@ async def admin_add_referrals(user_id: int, count: int) -> dict | None:
     Does NOT trigger notifications or affect global referral statistics.
     Returns updated {total_referrals, referral_discount}, or None if user not found.
     """
-    doc = await _users.find_one(
-        {"_id": user_id},
-        {"total_referrals": 1, "referral_discount": 1},
-    )
+    collection, doc = await _find_user_doc(user_id, {"total_referrals": 1, "referral_discount": 1})
     if doc is None:
         return None
 
@@ -544,7 +686,7 @@ async def admin_add_referrals(user_id: int, count: int) -> dict | None:
     new_referrals = current_referrals + count
     new_discount  = min(current_discount + count * reward_pct, max_discount)
 
-    await _users.update_one(
+    await collection.update_one(
         {"_id": user_id},
         {"$set": {
             "total_referrals":   new_referrals,
@@ -561,12 +703,12 @@ async def admin_add_referrals(user_id: int, count: int) -> dict | None:
 async def get_referral_stats() -> dict:
     """Return referral statistics and config for the admin referral settings panel."""
     enabled = (await get_setting("referral_enabled", "1")) == "1"
-    total_referrers = await _users.count_documents({"total_referrals": {"$gt": 0}})
-    agg_cursor = _users.aggregate([
-        {"$group": {"_id": None, "total": {"$sum": "$total_referrals"}}},
-    ])
-    agg_docs = await agg_cursor.to_list(length=1)
-    total_referrals = int(agg_docs[0]["total"]) if agg_docs else 0
+    referral_docs = await _collect_user_docs(
+        {"total_referrals": {"$gt": 0}},
+        {"_id": 1, "total_referrals": 1},
+    )
+    total_referrers = len(referral_docs)
+    total_referrals = sum(int(doc.get("total_referrals", 0) or 0) for doc in referral_docs)
     reward_pct   = int((await get_setting("referral_reward_pct",   "5"))   or 5)
     max_discount = int((await get_setting("max_referral_discount", "100")) or 100)
     max_refs     = int((await get_setting("max_referrals",         "0"))   or 0)
@@ -582,44 +724,46 @@ async def get_referral_stats() -> dict:
 
 async def reset_referral_data() -> None:
     """Reset all referral counters and discounts for every user. Keeps referral_code."""
-    await _users.update_many(
-        {},
-        {"$set": {
-            "referred_by":       None,
-            "total_referrals":   0,
-            "referral_discount": 0,
-        }},
-    )
+    for collection in _user_collections():
+        await collection.update_many(
+            {},
+            {"$set": {
+                "referred_by":       None,
+                "total_referrals":   0,
+                "referral_discount": 0,
+            }},
+        )
     logger.info("All referral data reset by admin")
 
 
 async def get_all_user_ids() -> list[int]:
     """Return every registered user ID (for broadcast)."""
-    cursor = _users.find({}, {"_id": 1})
-    return [doc["_id"] async for doc in cursor]
+    docs = await _collect_user_docs({}, {"_id": 1})
+    return [doc["_id"] for doc in docs]
 
 
 async def get_all_users() -> list[dict]:
     """Return registered users for the admin information view."""
-    cursor = _users.find(
+    docs = await _collect_user_docs(
         {},
         {"_id": 1, "username": 1, "first_name": 1, "joined_at": 1},
-    ).sort("joined_at", -1)
-    return [
+    )
+    users = [
         {
             "user_id": doc["_id"],
             "username": doc.get("username"),
             "first_name": doc.get("first_name") or "User",
             "joined_at": doc.get("joined_at"),
         }
-        async for doc in cursor
+        for doc in docs
     ]
+    return sorted(users, key=lambda user: _as_utc_datetime(user.get("joined_at")) or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
 
 
 async def get_user_info(user_id: int) -> dict | None:
     """Return the current stored profile fields for one user."""
-    doc = await _users.find_one(
-        {"_id": user_id},
+    _, doc = await _find_user_doc(
+        user_id,
         {"_id": 1, "username": 1, "first_name": 1, "joined_at": 1},
     )
     if not doc:
@@ -634,10 +778,7 @@ async def get_user_info(user_id: int) -> dict | None:
 
 async def get_user_referral_info(user_id: int) -> dict:
     """Return referral stats for a user: total_referrals and referral_discount."""
-    doc = await _users.find_one(
-        {"_id": user_id},
-        {"total_referrals": 1, "referral_discount": 1},
-    )
+    _, doc = await _find_user_doc(user_id, {"total_referrals": 1, "referral_discount": 1})
     if not doc:
         return {"total_referrals": 0, "referral_discount": 0}
     return {
@@ -866,7 +1007,8 @@ async def consume_referral_discount(user_id: int) -> None:
     discounted purchase is approved.  The user keeps their referral_code and
     referred_by so future referrals still work and new ones build a fresh
     discount from 0%."""
-    await _users.update_one(
+    collection = await _user_collection(user_id)
+    await collection.update_one(
         {"_id": user_id},
         {"$set": {"referral_discount": 0, "total_referrals": 0}},
     )
@@ -926,7 +1068,9 @@ async def create_order(
         }
         if vc_order_id:
             order_doc["vc_order_id"] = vc_order_id
-        await _orders.insert_one(order_doc)
+        if _secondary_orders is not None and await _orders.find_one({"_id": order_id}, {"_id": 1}):
+            raise Exception(f"UNIQUE constraint failed: orders.order_id ({order_id})")
+        await _new_order_collection().insert_one(order_doc)
     except Exception as exc:
         # Preserve the SQLite-era "UNIQUE" signal so callers retrying on
         # order_id collisions (see handlers/payment.py) keep working.
@@ -938,32 +1082,38 @@ async def create_order(
 
 async def supersede_active_orders(user_id: int, plan_id: int | None, new_order_id: str) -> int:
     """Invalidate older live orders for this user's exact plan."""
-    result = await _orders.update_many(
-        {
-            "user_id": user_id,
-            "plan_id": plan_id,
-            "_id": {"$ne": new_order_id},
-            "payment_status": {"$in": ["created", "pending"]},
-        },
-        {"$set": {
-            "payment_status": "superseded",
-            "superseded_by": new_order_id,
-            "cancelled_at": datetime.now(timezone.utc),
-        }},
-    )
-    if result.modified_count:
+    modified_count = 0
+    for collection in _order_collections():
+        result = await collection.update_many(
+            {
+                "user_id": user_id,
+                "plan_id": plan_id,
+                "_id": {"$ne": new_order_id},
+                "payment_status": {"$in": ["created", "pending"]},
+            },
+            {"$set": {
+                "payment_status": "superseded",
+                "superseded_by": new_order_id,
+                "cancelled_at": datetime.now(timezone.utc),
+            }},
+        )
+        modified_count += result.modified_count
+    if modified_count:
         logger.info(
             "VC orders superseded user_id=%s plan_id=%s new_order_id=%s count=%s",
-            user_id, plan_id, new_order_id, result.modified_count,
+            user_id, plan_id, new_order_id, modified_count,
         )
-    return result.modified_count
+    return modified_count
 
 
 async def update_order_status(order_id: str, status: str) -> bool:
     """Apply a legal order transition without reviving terminal orders."""
     if status not in {"pending", "expired", "failed", "cancelled", "rejected"}:
         return False
-    current = await _orders.find_one(
+    collection = await _find_order_collection(order_id)
+    if collection is None:
+        return False
+    current = await collection.find_one(
         {"_id": order_id}, {"payment_status": 1, "expires_at": 1}
     )
     if not current:
@@ -977,7 +1127,7 @@ async def update_order_status(order_id: str, status: str) -> bool:
     elif status == "pending":
         expires_at = _as_utc_datetime(current.get("expires_at"))
         if expires_at and datetime.now(timezone.utc) >= expires_at:
-            await _orders.update_one(
+            await collection.update_one(
                 {"_id": order_id, "payment_status": {"$in": ["created", "pending"]}},
                 {"$set": {"payment_status": "expired", "expiry_notified": False}},
             )
@@ -990,7 +1140,7 @@ async def update_order_status(order_id: str, status: str) -> bool:
             return False
     elif old_status not in {"created", "pending"}:
         return False
-    result = await _orders.update_one(
+    result = await collection.update_one(
         {"_id": order_id, "payment_status": old_status},
         {"$set": {"payment_status": status}},
     )
@@ -1002,34 +1152,37 @@ async def update_order_status(order_id: str, status: str) -> bool:
 async def expire_due_orders(now: datetime | None = None) -> list[dict]:
     """Atomically expire live orders and return their stored message IDs."""
     now = now or datetime.now(timezone.utc)
-    cursor = _orders.find(
-        {
-            "payment_status": {"$in": ["created", "pending"]},
-            "expires_at": {"$lte": now},
-        },
-        {
-            "_id": 1,
-            "user_id": 1,
-            "plan_id": 1,
-            "qr_message_id": 1,
-            "payment_message_id": 1,
-        },
-    )
-    due = [doc async for doc in cursor]
+    query = {
+        "payment_status": {"$in": ["created", "pending"]},
+        "expires_at": {"$lte": now},
+    }
+    projection = {
+        "_id": 1,
+        "user_id": 1,
+        "plan_id": 1,
+        "qr_message_id": 1,
+        "payment_message_id": 1,
+    }
     expired = []
-    for doc in due:
-        result = await _orders.update_one(
-            {"_id": doc["_id"], "payment_status": {"$in": ["created", "pending"]}},
-            {"$set": {"payment_status": "expired", "expiry_notified": False}},
-        )
-        if result.modified_count:
-            expired.append(doc)
+    for collection in _order_collections():
+        cursor = collection.find(query, projection)
+        due = [doc async for doc in cursor]
+        for doc in due:
+            result = await collection.update_one(
+                {"_id": doc["_id"], "payment_status": {"$in": ["created", "pending"]}},
+                {"$set": {"payment_status": "expired", "expiry_notified": False}},
+            )
+            if result.modified_count:
+                expired.append(doc)
     return expired
 
 
 async def claim_expiry_notification(order_id: str) -> bool:
     """Claim an expiry notice exactly once."""
-    result = await _orders.update_one(
+    collection = await _find_order_collection(order_id)
+    if collection is None:
+        return False
+    result = await collection.update_one(
         {"_id": order_id, "payment_status": "expired", "expiry_notified": {"$ne": True}},
         {"$set": {"expiry_notified": True}},
     )
@@ -1042,7 +1195,10 @@ async def update_order_messages(
     qr_message_id: int | None,
     payment_message_id: int,
 ) -> None:
-    await _orders.update_one(
+    collection = await _find_order_collection(order_id)
+    if collection is None:
+        return
+    await collection.update_one(
         {"_id": order_id, "user_id": user_id},
         {"$set": {
             "qr_message_id": qr_message_id,
@@ -1056,7 +1212,10 @@ async def update_order_status_message(
     user_id: int,
     status_message_id: int,
 ) -> None:
-    await _orders.update_one(
+    collection = await _find_order_collection(order_id)
+    if collection is None:
+        return
+    await collection.update_one(
         {"_id": order_id, "user_id": user_id},
         {"$set": {"status_message_id": status_message_id}},
     )
@@ -1064,7 +1223,10 @@ async def update_order_status_message(
 
 async def save_provider_response_summary(order_id: str, user_id: int, summary: dict) -> None:
     """Persist non-sensitive provider response fields for auditability."""
-    await _orders.update_one(
+    collection = await _find_order_collection(order_id)
+    if collection is None:
+        return
+    await collection.update_one(
         {"_id": order_id, "user_id": user_id},
         {"$set": {"provider_response_summary": summary}},
     )
@@ -1072,38 +1234,41 @@ async def save_provider_response_summary(order_id: str, user_id: int, summary: d
 
 async def get_active_order_for_user_plan(user_id: int, plan_id: int | None) -> dict | None:
     """Return a non-expired in-progress order for this exact user and plan."""
-    return await _orders.find_one(
-        {
-            "user_id": user_id,
-            "plan_id": plan_id,
-            "payment_status": {"$in": ["created", "pending"]},
-            "$or": [
-                {"expires_at": {"$gt": datetime.now(timezone.utc)}},
-                {"expires_at": {"$exists": False}},
-                {"expires_at": None},
-            ],
-        },
-        {
-            "_id": 1,
-            "user_id": 1,
-            "plan_id": 1,
-            "plan_name": 1,
-            "plan_price": 1,
-            "final_price": 1,
-            "plan_validity": 1,
-            "access_link": 1,
-            "payment_status": 1,
-            "payment_purpose": 1,
-            "upi_uri": 1,
-            "payee_name": 1,
-            "qr_image": 1,
-            "expires_at": 1,
-            "qr_message_id": 1,
-            "payment_message_id": 1,
-            "status_message_id": 1,
-            "referral_discount_used": 1,
-        },
-    )
+    query = {
+        "user_id": user_id,
+        "plan_id": plan_id,
+        "payment_status": {"$in": ["created", "pending"]},
+        "$or": [
+            {"expires_at": {"$gt": datetime.now(timezone.utc)}},
+            {"expires_at": {"$exists": False}},
+            {"expires_at": None},
+        ],
+    }
+    projection = {
+        "_id": 1,
+        "user_id": 1,
+        "plan_id": 1,
+        "plan_name": 1,
+        "plan_price": 1,
+        "final_price": 1,
+        "plan_validity": 1,
+        "access_link": 1,
+        "payment_status": 1,
+        "payment_purpose": 1,
+        "upi_uri": 1,
+        "payee_name": 1,
+        "qr_image": 1,
+        "expires_at": 1,
+        "qr_message_id": 1,
+        "payment_message_id": 1,
+        "status_message_id": 1,
+        "referral_discount_used": 1,
+    }
+    for collection in _order_collections():
+        doc = await collection.find_one(query, projection)
+        if doc:
+            return doc
+    return None
 
 
 async def approve_order(
@@ -1140,7 +1305,10 @@ async def approve_order(
         query["vc_order_id"] = expected_vc_order_id
     if expected_amount is not None:
         query["expected_amount"] = expected_amount
-    peek = await _orders.find_one(query)
+    collection = await _find_order_collection(order_id)
+    if collection is None:
+        return None
+    peek = await collection.find_one(query)
     if not peek:
         return None
 
@@ -1153,7 +1321,7 @@ async def approve_order(
 
     # Atomic compare-and-set: only succeeds if the order is still 'pending' at
     # the moment of the update, preventing a double-approve race.
-    doc = await _orders.find_one_and_update(
+    doc = await collection.find_one_and_update(
         query,
         {"$set": {
             "payment_status":     "approved",
@@ -1189,12 +1357,12 @@ async def approve_order(
 
 async def get_pending_orders() -> list[dict]:
     """Return all orders with payment_status='pending'."""
-    cursor = _orders.find(
+    docs = await _collect_order_docs(
         {"payment_status": "pending"},
         {"_id": 1, "user_id": 1, "plan_name": 1, "plan_price": 1, "final_price": 1, "created_at": 1},
-    ).sort("created_at", -1)
+    )
     result = []
-    async for doc in cursor:
+    for doc in docs:
         plan_price = doc.get("plan_price", "—")
         result.append({
             "order_id":    doc["_id"],
@@ -1204,12 +1372,16 @@ async def get_pending_orders() -> list[dict]:
             "final_price": doc.get("final_price") or plan_price,
             "created_at":  doc.get("created_at"),
         })
-    return result
+    return sorted(
+        result,
+        key=lambda order: _as_utc_datetime(order.get("created_at")) or datetime.min.replace(tzinfo=timezone.utc),
+        reverse=True,
+    )
 
 
 async def get_order(order_id: str) -> dict | None:
     """Return a full order document as a plain dict, or None if not found."""
-    doc = await _orders.find_one({"_id": order_id})
+    _, doc = await _find_order_doc(order_id)
     if doc is None:
         return None
     return {
@@ -1239,10 +1411,7 @@ async def get_order(order_id: str) -> dict | None:
 async def get_order_final_price(order_id: str) -> str | None:
     """Return the stored final_price for an order, falling back to plan_price.
     Returns None if the order does not exist."""
-    doc = await _orders.find_one(
-        {"_id": order_id},
-        {"plan_price": 1, "final_price": 1},
-    )
+    _, doc = await _find_order_doc(order_id, {"plan_price": 1, "final_price": 1})
     if doc is None:
         return None
     return doc.get("final_price") or doc.get("plan_price", "—")
@@ -1250,40 +1419,52 @@ async def get_order_final_price(order_id: str) -> str | None:
 
 async def user_has_active_plan(user_id: int, plan_id: int) -> bool:
     """Return True if the user has an approved, still-valid subscription for this exact plan."""
-    now_iso = datetime.now(timezone.utc).isoformat()
-    doc = await _orders.find_one(
-        {
-            "user_id":        user_id,
-            "plan_id":        plan_id,
-            "payment_status": "approved",
-            "subscription_end": {"$gte": now_iso},
-        },
-        {"_id": 1},
-    )
-    return doc is not None
+    now = datetime.now(timezone.utc)
+    query = {"user_id": user_id, "plan_id": plan_id, "payment_status": "approved"}
+    for doc in await _collect_order_docs(query, {"subscription_end": 1}):
+        subscription_end = _as_utc_datetime(doc.get("subscription_end"))
+        if subscription_end is not None and subscription_end >= now:
+            return True
+    return False
 
 
 async def get_user_active_subscription(user_id: int) -> dict | None:
     """Return the most recent approved/active order for a user, or None."""
-    now_iso = datetime.now(timezone.utc).isoformat()
-    doc = await _orders.find_one(
-        {
-            "user_id": user_id,
-            "payment_status": "approved",
-            "subscription_end": {"$gte": now_iso},
-        },
-        sort=[("subscription_end", -1)],
+    now = datetime.now(timezone.utc)
+    query = {"user_id": user_id, "payment_status": "approved"}
+    docs = [
+        doc for doc in await _collect_order_docs(query)
+        if (subscription_end := _as_utc_datetime(doc.get("subscription_end"))) is not None
+        and subscription_end >= now
+    ]
+    doc = max(
+        docs,
+        key=lambda order: _as_utc_datetime(order.get("subscription_end")) or datetime.min.replace(tzinfo=timezone.utc),
+        default=None,
     )
     if not doc:
         return None
+    subscription_start = _as_utc_datetime(doc.get("subscription_start"))
+    subscription_end = _as_utc_datetime(doc.get("subscription_end"))
     return {
         "order_id":           doc["_id"],
         "plan_name":          doc.get("plan_name"),
         "plan_price":         doc.get("plan_price"),
         "plan_validity":      doc.get("plan_validity"),
-        "subscription_start": doc.get("subscription_start"),
-        "subscription_end":   doc.get("subscription_end"),
+        "subscription_start": subscription_start.isoformat() if subscription_start else doc.get("subscription_start"),
+        "subscription_end":   subscription_end.isoformat() if subscription_end else doc.get("subscription_end"),
     }
+
+
+async def get_approved_subscriber_ids(plan_id: int) -> list[int]:
+    """Return unique user IDs with an approved order for a plan across both stores."""
+    user_ids = set()
+    for collection in _order_collections():
+        user_ids.update(await collection.distinct(
+            "user_id",
+            {"payment_status": "approved", "plan_id": plan_id},
+        ))
+    return list(user_ids)
 
 
 # ── Settings ─────────────────────────────────────────────────────────────────
@@ -1330,7 +1511,7 @@ async def create_demo_session(
     import secrets
 
     session_id = secrets.token_urlsafe(8)
-    await _demo_sessions.insert_one({
+    await _new_demo_session_collection().insert_one({
         "_id": session_id,
         "user_id": user_id,
         "message_ids": [],
@@ -1341,7 +1522,8 @@ async def create_demo_session(
 
 
 async def activate_demo_session(session_id: str, message_ids: list[int], expires_at: datetime) -> None:
-    await _demo_sessions.update_one(
+    collection = await _demo_session_collection(session_id)
+    await collection.update_one(
         {"_id": session_id},
         {"$set": {
             "message_ids": list(message_ids),
@@ -1353,23 +1535,30 @@ async def activate_demo_session(session_id: str, message_ids: list[int], expires
 
 
 async def discard_demo_session(session_id: str) -> None:
-    await _demo_sessions.delete_one({"_id": session_id})
+    collection = await _demo_session_collection(session_id)
+    await collection.delete_one({"_id": session_id})
 
 
 async def get_due_demo_sessions(now: datetime) -> list[dict]:
-    cursor = _demo_sessions.find({"status": "active", "expires_at": {"$lte": now}})
-    return [doc async for doc in cursor]
+    sessions = {}
+    for collection in _demo_session_collections():
+        cursor = collection.find({"status": "active", "expires_at": {"$lte": now}})
+        async for doc in cursor:
+            sessions.setdefault(doc["_id"], doc)
+    return list(sessions.values())
 
 
 async def claim_demo_expiry(session_id: str) -> dict | None:
-    return await _demo_sessions.find_one_and_update(
+    collection = await _demo_session_collection(session_id)
+    return await collection.find_one_and_update(
         {"_id": session_id, "status": "active"},
         {"$set": {"status": "deleting", "updated_at": datetime.now(timezone.utc)}},
     )
 
 
 async def complete_demo_deletion(session_id: str) -> None:
-    await _demo_sessions.update_one(
+    collection = await _demo_session_collection(session_id)
+    await collection.update_one(
         {"_id": session_id},
         {"$set": {
             "message_ids": [],
@@ -1397,7 +1586,9 @@ async def set_pending_reminder(
     creating a duplicate). plan_id is kept so the reminder's Buy Now button
     can resume the flow for the exact plan it was scheduled for.
     """
-    await _reminders.replace_one(
+    if _secondary_reminders is not None:
+        await _reminders.delete_one({"_id": user_id})
+    await _new_reminder_collection().replace_one(
         {"_id": user_id},
         {
             "_id":           user_id,
@@ -1429,13 +1620,18 @@ async def cancel_reminder(user_id: int, order_id: str | None = None) -> None:
     query: dict = {"_id": user_id}
     if order_id is not None:
         query["order_id"] = order_id
-    await _reminders.delete_one(query)
+    for collection in _reminder_collections():
+        await collection.delete_one(query)
 
 
 async def get_due_first_reminders(now: datetime) -> list[dict]:
     """Return reminder docs whose first reminder is due and not yet sent."""
-    cursor = _reminders.find({"first_sent": False, "first_due": {"$lte": now}})
-    return [doc async for doc in cursor]
+    reminders = {}
+    for collection in _reminder_collections():
+        cursor = collection.find({"first_sent": False, "first_due": {"$lte": now}})
+        async for doc in cursor:
+            reminders.setdefault((doc["_id"], doc.get("order_id")), doc)
+    return list(reminders.values())
 
 
 async def mark_first_reminder_sent(user_id: int, order_id: str) -> None:
@@ -1444,7 +1640,8 @@ async def mark_first_reminder_sent(user_id: int, order_id: str) -> None:
     for — if the user replaced the schedule (repeat Buy Now) in the meantime,
     this is a no-op and the new schedule is left untouched.
     """
-    await _reminders.update_one(
+    collection = await _reminder_collection({"_id": user_id, "order_id": order_id})
+    await collection.update_one(
         {"_id": user_id, "order_id": order_id},
         {"$set": {"first_sent": True}},
     )
@@ -1452,8 +1649,12 @@ async def mark_first_reminder_sent(user_id: int, order_id: str) -> None:
 
 async def get_due_second_reminders(now: datetime) -> list[dict]:
     """Return reminder docs whose final reminder is due and not yet sent."""
-    cursor = _reminders.find({"second_sent": False, "second_due": {"$lte": now}})
-    return [doc async for doc in cursor]
+    reminders = {}
+    for collection in _reminder_collections():
+        cursor = collection.find({"second_sent": False, "second_due": {"$lte": now}})
+        async for doc in cursor:
+            reminders.setdefault((doc["_id"], doc.get("order_id")), doc)
+    return list(reminders.values())
 
 
 async def mark_second_reminder_sent(user_id: int, order_id: str) -> None:
@@ -1461,34 +1662,46 @@ async def mark_second_reminder_sent(user_id: int, order_id: str) -> None:
     The schedule is complete after the final reminder — remove it, scoped to
     the order it was scheduled for (see mark_first_reminder_sent).
     """
-    await _reminders.delete_one({"_id": user_id, "order_id": order_id})
+    collection = await _reminder_collection({"_id": user_id, "order_id": order_id})
+    await collection.delete_one({"_id": user_id, "order_id": order_id})
 
 
 # ── Statistics ────────────────────────────────────────────────────────────────
 
 async def get_stats() -> dict:
     """Return a stats dict for the admin statistics panel."""
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now = datetime.now(timezone.utc)
 
-    total_users = await _users.count_documents({})
+    user_docs = await _collect_user_docs({}, {"_id": 1})
+    total_users = len(user_docs)
     total_plans = await _plans.count_documents({})
 
-    active_subs = await _orders.count_documents({
-        "payment_status": "approved",
-        "subscription_end": {"$gte": now_iso},
-    })
-    expired_subs = await _orders.count_documents({
-        "payment_status": "approved",
-        "subscription_end": {"$lt": now_iso},
-    })
-    pending = await _orders.count_documents({"payment_status": "pending"})
-    approved_orders = await _orders.count_documents({"payment_status": "approved"})
-    rejected_orders = await _orders.count_documents({"payment_status": "rejected"})
+    active_subs = 0
+    expired_subs = 0
+    approved_orders_docs = await _collect_order_docs(
+        {"payment_status": "approved"},
+        {"subscription_end": 1},
+    )
+    for order in approved_orders_docs:
+        subscription_end = _as_utc_datetime(order.get("subscription_end"))
+        if subscription_end is None:
+            continue
+        if subscription_end >= now:
+            active_subs += 1
+        else:
+            expired_subs += 1
+    pending = 0
+    approved_orders = 0
+    rejected_orders = 0
+    for collection in _order_collections():
+        pending += await collection.count_documents({"payment_status": "pending"})
+        approved_orders += await collection.count_documents({"payment_status": "approved"})
+        rejected_orders += await collection.count_documents({"payment_status": "rejected"})
 
     # Revenue: sum plan_price (stored as string) across every approved order.
     # $toDouble handles numeric strings like "99", "199.50"; non-numeric
     # values are coerced to 0 via $convert's onError so the pipeline never raises.
-    revenue_cursor = _orders.aggregate([
+    revenue_pipeline = [
         {"$match": {"payment_status": "approved"}},
         {"$group": {
             "_id": None,
@@ -1503,9 +1716,12 @@ async def get_stats() -> dict:
                 }
             },
         }},
-    ])
-    revenue_docs = await revenue_cursor.to_list(length=1)
-    total_revenue = float(revenue_docs[0]["total"]) if revenue_docs else 0.0
+    ]
+    total_revenue = 0.0
+    for collection in _order_collections():
+        revenue_docs = await collection.aggregate(revenue_pipeline).to_list(length=1)
+        if revenue_docs:
+            total_revenue += float(revenue_docs[0]["total"])
 
     return {
         "total_users":      total_users,
@@ -1559,14 +1775,13 @@ async def get_payment_stats_last_24h() -> dict:
     ]
 
     providers = {key: {"payments": 0, "amount": 0.0} for key in ("famapp", "manual", "vc_gateway")}
-    async for doc in _orders.aggregate(pipeline):
-        provider = doc.get("_id")
-        if provider not in providers:
-            continue
-        providers[provider] = {
-            "payments": int(doc.get("payments", 0) or 0),
-            "amount": float(doc.get("amount", 0.0) or 0.0),
-        }
+    for collection in _order_collections():
+        async for doc in collection.aggregate(pipeline):
+            provider = doc.get("_id")
+            if provider not in providers:
+                continue
+            providers[provider]["payments"] += int(doc.get("payments", 0) or 0)
+            providers[provider]["amount"] += float(doc.get("amount", 0.0) or 0.0)
 
     total_payments = sum(item["payments"] for item in providers.values())
     total_amount = sum(item["amount"] for item in providers.values())
