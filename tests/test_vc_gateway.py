@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
 
+from pymongo.errors import OperationFailure
+
 os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("ADMIN_IDS", "1")
 os.environ.setdefault("MONGODB_URI", "mongodb://localhost:27017")
@@ -391,9 +393,13 @@ class VcGatewayTests(unittest.TestCase):
             "access_link": "https://example.com/access",
         }
 
-        async def run(approval):
+        async def run(approval, latest_status="created"):
             with (
-                patch.object(payment, "get_order", new=AsyncMock(return_value=order)),
+                patch.object(
+                    payment,
+                    "get_order",
+                    new=AsyncMock(side_effect=[order, {**order, "payment_status": latest_status}]),
+                ),
                 patch.object(payment, "verify_vc_gateway_payment", new=AsyncMock(return_value=("SUCCESS", {"status": "SUCCESS", "order_id": "VC1", "amount": "39.00"}))),
                 patch.object(payment, "save_provider_response_summary", new=AsyncMock()),
                 patch.object(payment, "approve_vc_gateway_order", new=AsyncMock(return_value=approval)) as approve,
@@ -407,9 +413,56 @@ class VcGatewayTests(unittest.TestCase):
         approve.assert_awaited_once()
         self.assertIn("https://example.com/access", edit.await_args_list[-1].args[5])
 
-        approve, edit = asyncio.run(run(None))
+        approve, edit = asyncio.run(run(None, "approved"))
         approve.assert_awaited_once()
         self.assertIn("already activated", edit.await_args_list[-1].args[5])
+
+        _, edit = asyncio.run(run(None))
+        self.assertIn("do not pay again", edit.await_args_list[-1].args[5])
+        self.assertNotIn("already activated", edit.await_args_list[-1].args[5])
+
+    def test_vc_success_reports_unconfirmed_activation_on_database_failure(self):
+        order = {
+            "order_id": "ORD1",
+            "user_id": 7,
+            "expected_amount": "39.00",
+            "payment_provider": "vc_gateway",
+            "vc_order_id": "VC1",
+            "payment_status": "created",
+            "expires_at": None,
+            "status_message_id": 55,
+        }
+
+        class DummyCall:
+            data = "vc_check:ORD1"
+            from_user = SimpleNamespace(id=7, first_name="Demo")
+            message = SimpleNamespace()
+            answer = AsyncMock()
+
+        async def run():
+            with (
+                patch.object(payment, "get_order", new=AsyncMock(return_value=order)),
+                patch.object(
+                    payment,
+                    "verify_vc_gateway_payment",
+                    new=AsyncMock(return_value=("SUCCESS", {"status": "SUCCESS"})),
+                ),
+                patch.object(payment, "save_provider_response_summary", new=AsyncMock()),
+                patch.object(
+                    payment,
+                    "approve_vc_gateway_order",
+                    new=AsyncMock(side_effect=OperationFailure("storage quota exceeded")),
+                ),
+                patch.object(payment, "_edit_or_create_status_message", new=AsyncMock()) as edit,
+            ):
+                await payment.callback_vc_check(DummyCall(), AsyncMock())
+                return edit
+
+        edit = asyncio.run(run())
+        text = edit.await_args.args[5]
+        self.assertIn("could not confirm", text)
+        self.assertIn("do not pay again", text)
+        self.assertNotIn("Plan Activated", text)
 
     def test_repeated_vc_status_checks_reuse_current_status_message(self):
         order = {

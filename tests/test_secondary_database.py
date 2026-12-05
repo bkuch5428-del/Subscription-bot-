@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from pymongo.errors import OperationFailure
+
 os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("ADMIN_IDS", "1")
 os.environ.setdefault("MONGODB_URI", "mongodb://localhost:27017")
@@ -25,6 +27,47 @@ class _Cursor:
 
 
 class SecondaryDatabaseTests(unittest.TestCase):
+    def test_init_with_secondary_never_writes_or_indexes_legacy_database(self):
+        legacy_admin = SimpleNamespace(command=AsyncMock())
+        secondary_admin = SimpleNamespace(command=AsyncMock())
+        legacy_orders = AsyncMock()
+        legacy_reminders = AsyncMock()
+        legacy_demo_sessions = AsyncMock()
+        secondary_orders = AsyncMock()
+        secondary_reminders = AsyncMock()
+        secondary_demo_sessions = AsyncMock()
+        plans = AsyncMock()
+        counters = AsyncMock()
+        settings = AsyncMock()
+
+        async def initialize():
+            with (
+                patch.object(database, "_client", SimpleNamespace(admin=legacy_admin)),
+                patch.object(database, "_secondary_client", SimpleNamespace(admin=secondary_admin)),
+                patch.object(database, "_orders", legacy_orders),
+                patch.object(database, "_reminders", legacy_reminders),
+                patch.object(database, "_demo_sessions", legacy_demo_sessions),
+                patch.object(database, "_secondary_orders", secondary_orders),
+                patch.object(database, "_secondary_reminders", secondary_reminders),
+                patch.object(database, "_secondary_demo_sessions", secondary_demo_sessions),
+                patch.object(database, "_plans", plans),
+                patch.object(database, "_counters", counters),
+                patch.object(database, "_settings", settings),
+            ):
+                await database.init_db()
+
+        asyncio.run(initialize())
+
+        legacy_admin.command.assert_awaited_once_with("ping")
+        secondary_admin.command.assert_awaited_once_with("ping")
+        for collection in (legacy_orders, legacy_reminders, legacy_demo_sessions):
+            collection.create_index.assert_not_awaited()
+        for collection in (secondary_orders, secondary_reminders, secondary_demo_sessions):
+            collection.create_index.assert_awaited()
+        plans.find.assert_not_called()
+        counters.update_one.assert_not_awaited()
+        settings.update_one.assert_not_awaited()
+
     def test_existing_user_stays_in_legacy_collection(self):
         legacy_users = AsyncMock()
         legacy_users.find_one = AsyncMock(return_value={"_id": 7})
@@ -89,6 +132,63 @@ class SecondaryDatabaseTests(unittest.TestCase):
         asyncio.run(create())
         legacy_orders.insert_one.assert_not_awaited()
         secondary_orders.insert_one.assert_awaited_once()
+
+    def test_new_reminder_does_not_delete_legacy_schedule(self):
+        legacy_reminders = AsyncMock()
+        secondary_reminders = AsyncMock()
+
+        async def create():
+            with (
+                patch.object(database, "_reminders", legacy_reminders),
+                patch.object(database, "_secondary_reminders", secondary_reminders),
+            ):
+                await database.set_pending_reminder(
+                    7,
+                    "ORDER-NEW",
+                    1,
+                    "Gold",
+                    "199",
+                    "30 days",
+                    datetime.now(timezone.utc),
+                    datetime.now(timezone.utc) + timedelta(days=1),
+                )
+
+        asyncio.run(create())
+        legacy_reminders.delete_one.assert_not_awaited()
+        secondary_reminders.replace_one.assert_awaited_once()
+
+    def test_expiry_failure_in_legacy_does_not_block_secondary_orders(self):
+        now = datetime.now(timezone.utc)
+        legacy_order = {"_id": "ORDER-LEGACY", "user_id": 7}
+        secondary_order = {"_id": "ORDER-SECONDARY", "user_id": 8}
+
+        class ExpiringCollection:
+            def __init__(self, document, error=None):
+                self.document = document
+                self.error = error
+
+            def find(self, *_args):
+                return _Cursor([self.document])
+
+            async def update_one(self, *_args):
+                if self.error:
+                    raise self.error
+                return SimpleNamespace(modified_count=1)
+
+        legacy_orders = ExpiringCollection(
+            legacy_order,
+            OperationFailure("legacy storage quota exceeded"),
+        )
+        secondary_orders = ExpiringCollection(secondary_order)
+
+        async def expire():
+            with (
+                patch.object(database, "_orders", legacy_orders),
+                patch.object(database, "_secondary_orders", secondary_orders),
+            ):
+                return await database.expire_due_orders(now)
+
+        self.assertEqual(asyncio.run(expire()), [secondary_order])
 
     def test_existing_order_id_is_not_reused_in_secondary_collection(self):
         legacy_orders = AsyncMock()

@@ -25,7 +25,7 @@ from datetime import datetime, timezone, timedelta
 
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo import ReturnDocument, UpdateOne
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from config import VC_GATEWAY_ENABLED
 
 logger = logging.getLogger(__name__)
@@ -239,10 +239,27 @@ _DEFAULT_REMINDER_SECOND_MESSAGE = (
 
 async def init_db() -> None:
     """
-    Ensure indexes exist and seed default settings. Collections themselves
-    are auto-created by MongoDB on first insert, so nothing else is required.
-    This is safe to call on every startup — it never resets existing data.
+    Initialize the configured databases without modifying legacy data when a
+    secondary database is in use.
     """
+    if _secondary_orders is not None:
+        await _client.admin.command("ping")
+        await _secondary_client.admin.command("ping")
+        await _secondary_orders.create_index("payment_status")
+        await _secondary_orders.create_index("user_id")
+        await _secondary_orders.create_index("subscription_end")
+        await _secondary_orders.create_index("payment_provider")
+        await _secondary_orders.create_index("vc_order_id", sparse=True, unique=True)
+        await _secondary_reminders.create_index("first_due")
+        await _secondary_reminders.create_index("second_due")
+        await _secondary_demo_sessions.create_index([("status", 1), ("expires_at", 1)])
+        logger.info(
+            "Legacy MongoDB connected — database %r is read-only during startup",
+            DB_NAME,
+        )
+        logger.info("Secondary MongoDB connected — database %r ready", DB_NAME)
+        return
+
     # Helpful indexes (no-ops if they already exist)
     await _orders.create_index("payment_status")
     await _orders.create_index("user_id")
@@ -252,15 +269,6 @@ async def init_db() -> None:
     await _reminders.create_index("first_due")
     await _reminders.create_index("second_due")
     await _demo_sessions.create_index([("status", 1), ("expires_at", 1)])
-    if _secondary_orders is not None:
-        await _secondary_orders.create_index("payment_status")
-        await _secondary_orders.create_index("user_id")
-        await _secondary_orders.create_index("subscription_end")
-        await _secondary_orders.create_index("payment_provider")
-        await _secondary_orders.create_index("vc_order_id", sparse=True, unique=True)
-        await _secondary_reminders.create_index("first_due")
-        await _secondary_reminders.create_index("second_due")
-        await _secondary_demo_sessions.create_index([("status", 1), ("expires_at", 1)])
 
     # Backfill sort_order for legacy plans (created before plan ordering
     # existed) so every plan has one, without disturbing admin-set orders.
@@ -354,8 +362,6 @@ async def init_db() -> None:
         )
         logger.info("Migrated payment_message: updated 'I Have Paid' line to 'Check Payment Status'")
 
-    if _secondary_client is not None:
-        logger.info("Secondary MongoDB connected — database %r ready", DB_NAME)
     logger.info("MongoDB connected — database %r ready", DB_NAME)
 
 
@@ -1168,10 +1174,14 @@ async def expire_due_orders(now: datetime | None = None) -> list[dict]:
         cursor = collection.find(query, projection)
         due = [doc async for doc in cursor]
         for doc in due:
-            result = await collection.update_one(
-                {"_id": doc["_id"], "payment_status": {"$in": ["created", "pending"]}},
-                {"$set": {"payment_status": "expired", "expiry_notified": False}},
-            )
+            try:
+                result = await collection.update_one(
+                    {"_id": doc["_id"], "payment_status": {"$in": ["created", "pending"]}},
+                    {"$set": {"payment_status": "expired", "expiry_notified": False}},
+                )
+            except PyMongoError:
+                logger.exception("Could not expire order %s", doc["_id"])
+                continue
             if result.modified_count:
                 expired.append(doc)
     return expired
@@ -1338,13 +1348,25 @@ async def approve_order(
     # Payment is confirmed — cancel the reminder scheduled for THIS order only
     # (scoped by order_id so a newer schedule from a repeat Buy Now isn't
     # accidentally wiped if an older order gets approved late).
-    await cancel_reminder(doc["user_id"], order_id)
+    try:
+        await cancel_reminder(doc["user_id"], order_id)
+    except PyMongoError:
+        logger.exception(
+            "Order %s was approved but its reminder could not be cancelled",
+            order_id,
+        )
 
     # Consume the referral discount if one was applied to this order.
     # Only an approved payment triggers consumption; pending/rejected/cancelled
     # orders never reach this branch.
     if int(doc.get("referral_discount_used", 0) or 0) > 0:
-        await consume_referral_discount(doc["user_id"])
+        try:
+            await consume_referral_discount(doc["user_id"])
+        except PyMongoError:
+            logger.exception(
+                "Order %s was approved but the referral discount could not be consumed",
+                order_id,
+            )
 
     return {
         "user_id":          doc["user_id"],
@@ -1586,8 +1608,6 @@ async def set_pending_reminder(
     creating a duplicate). plan_id is kept so the reminder's Buy Now button
     can resume the flow for the exact plan it was scheduled for.
     """
-    if _secondary_reminders is not None:
-        await _reminders.delete_one({"_id": user_id})
     await _new_reminder_collection().replace_one(
         {"_id": user_id},
         {
