@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 from aiogram import Router, Bot
 from aiogram.filters import CommandStart
 from aiogram.types import Message, CallbackQuery
+from pymongo.errors import PyMongoError
 
 from database import (
     save_user, save_referral, get_user_referral_info,
@@ -275,13 +276,18 @@ async def cmd_start(message: Message, bot: Bot) -> None:
         logger.exception("Start demo delivery failed for user %s; continuing to /start UI", user.id)
 
     step_started = time.perf_counter()
-    plans, welcome_setting, has_approved, first_setting, max_setting = await asyncio.gather(
-        get_visible_plans(),
-        get_setting("welcome_message"),
-        has_any_approved_order(user.id),
-        get_setting("start_reminder_first_min", "15"),
-        get_setting("start_reminder_first_max", "30"),
-    )
+    try:
+        plans, welcome_setting, has_approved, first_setting, max_setting = await asyncio.gather(
+            get_visible_plans(),
+            get_setting("welcome_message"),
+            has_any_approved_order(user.id),
+            get_setting("start_reminder_first_min", "15"),
+            get_setting("start_reminder_first_max", "30"),
+        )
+    except PyMongoError:
+        logger.exception("Failed to load /start data for user %s", user.id)
+        await message.answer("⚠️ We couldn't load the bot menu right now. Please try /start again shortly.")
+        return
     _log_timing("/start", "force-sub check", flow_started, step_started)
     _log_timing("/start", "plans query", flow_started, step_started)
     welcome_text = welcome_setting or _DEFAULT_WELCOME

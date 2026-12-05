@@ -66,14 +66,14 @@ async def main() -> None:
 
     # Registration order matters for filter priority:
     # admin first (catches /admin and all admin_ callbacks),
-    # then commands (/plans, /status, /help, /contact),
-    # then payment (buy:, paid:, approve:, reject:, cancel_*),
-    # then start (catch-all plan:, back, show_plans, main_menu).
+    # then settings and commands,
+    # then start (/start and plan-list callbacks),
+    # then payment (buy:, paid:, approve:, reject:, cancel_*).
     dp.include_router(admin.router)
     dp.include_router(settings_handler.router)
     dp.include_router(commands.router)
-    dp.include_router(payment.router)
     dp.include_router(start.router)
+    dp.include_router(payment.router)
 
     await bot.set_my_commands(BOT_COMMANDS)
 
